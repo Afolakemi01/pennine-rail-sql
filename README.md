@@ -26,7 +26,8 @@ pennine-rail-sql/
     ├── 06_dates_strings_sets.sql # date and string reporting, set operations and recursive CTEs
     ├── 07_window_functions.sql  # window-function analysis: revenue share, running totals, moving averages, ranking, latest record per station, month-on-month change and sales-gap detection
     ├── 08_constraints.sql      # orphan checks, data corrections, foreign keys and CHECK constraints
-    └── 09_normalisation.sql     # functional dependencies, normal-form review and fare-dependency check
+    ├── 09_normalisation.sql  # functional dependencies, normal-form review and fare-dependency check
+    └── 10_indexes.sql     # scaled-up test table, before/after query plans, index choices
 ```
 
 ## How to run
@@ -45,6 +46,7 @@ psql -d pennine_rail -P pager=off -f sql/05_subquery_questions.sql
 psql -d pennine_rail -P pager=off -f sql/06_dates_strings_sets.sql
 psql -d pennine_rail -P pager=off -f sql/07_window_functions.sql
 psql -d pennine_rail -P pager=off -f sql/09_normalisation.sql
+psql -d pennine_rail -P pager=off -f sql/10_indexes.sql
 ```
 
 `00_setup.sql` drops and rebuilds the tables from the raw load, which removes all constraints and restores two uncorrected rows. Always run `08_constraints.sql` immediately after it.
@@ -98,6 +100,27 @@ Correcting the rating raised the network average rating from 3.76 to 3.85 and ch
 - **Region is not copied onto tickets.** Regional reporting joins `tickets -> stations -> regions`. Storing the region on each ticket would save one join but create an update anomaly if a station changed region.
 - **Fixed value sets use CHECK constraints, not lookup tables.** Ticket type, class, passenger type, channel and status have no attributes of their own, so a lookup table would add joins without removing any dependency.
 - **Known trade-off:** `tickets` references stations by name, a descriptive attribute that can change. Renaming a station is blocked by the foreign keys (default `ON UPDATE NO ACTION`) while tickets still reference the old name. Migrating `tickets` to `station_code`, with a view that keeps the current column names for existing queries, is a planned improvement.
+
+## Performance and indexing
+
+The live tables are small (60 tickets fit in 1 page), so a Seq Scan is always cheapest and an
+index cannot help. To test indexing properly, `sql/10_indexes.sql` builds `tickets_big`:
+the 60 tickets copied 20,000 times (1,200,000 rows) with dates spread over 34 months.
+The real tables are unchanged.
+
+| Query | Before | After | Change |
+|---|---|---|---|
+| Travel in March 2028 (bare date range) | Parallel Seq Scan, read 16,256 pages, removed 1,162,800 rows, 49.0 ms | Bitmap Index Scan on `travel_date`, read 754 pages, 0 rows removed, 20.9 ms | ~2.3× faster |
+| Same query using `DATE_TRUNC` on the column | Parallel Seq Scan, index ignored, guessed 6,000 rows vs 37,200 actual, 139.1 ms | Rewritten as a bare range: 20.9 ms | ~6.7× faster |
+
+**Why each index:**
+- `travel_date`: the B-tree is sorted by date, so a one-month range jumps to the first date and reads forward, touching about 3% of rows instead of all of them.
+- `origin`, `destination`: foreign keys to `stations`. Deleting a station makes PostgreSQL search tickets for matching rows. The index turns that full scan into a direct lookup.
+- No index on `stations` FK columns: 7 rows fit in 1 page, so a Seq Scan is cheaper.
+
+**Function-on-column fix:** `DATE_TRUNC('month', travel_date) = ...` hides the raw column, and the index is sorted by the raw value, so the planner cannot use it. PostgreSQL also has no statistics on the expression and guesses a default 0.5%. A bare range (`>= '2028-03-01' AND < '2028-04-01'`) uses the index and gives the same result. The earlier query files were checked and only use `DATE_TRUNC` in SELECT and GROUP BY, where an index would not help anyway.
+
+**Trade-off:** `tickets_big` has 4 indexes, so every inserted ticket costs 1 table write + 4 index writes. None is redundant: each covers a different column.
 
 ## Findings
 
