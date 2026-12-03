@@ -88,3 +88,33 @@ INSERT INTO service_seats VALUES (101, 5);
 -- Fix 2: let the database evaluate the change. After waiting for the
 -- lock, the UPDATE re-reads the latest committed row before writing.
 UPDATE service_seats SET seats_left = seats_left - 1 WHERE service_id = 101;
+
+-- ---------------------------------------------------------------
+-- Concurrency: deadlock from opposite lock orders
+-- ---------------------------------------------------------------
+INSERT INTO service_seats VALUES (102, 5);
+
+-- Bug: A locks 101 then 102; B locks 102 then 101.
+-- A: BEGIN; UPDATE ... WHERE service_id = 101;
+-- B: BEGIN; UPDATE ... WHERE service_id = 102;
+-- A: UPDATE ... WHERE service_id = 102;   -- waits for B
+-- B: UPDATE ... WHERE service_id = 101;   -- ERROR: deadlock detected
+-- PostgreSQL detects the wait cycle and aborts B as the victim; B's
+-- COMMIT prints ROLLBACK. A's waiting update then completes.
+
+-- Fix: every transaction locks its rows in one consistent order
+-- (ORDER BY service_id) before updating, so a cycle cannot form.
+-- A second session waits on the first row instead of deadlocking.
+-- The application should still retry the whole transaction on a
+-- deadlock error, as a safety net.
+UPDATE service_seats SET seats_left = 5;
+
+BEGIN;
+SELECT * FROM service_seats
+WHERE service_id IN (101, 102)
+ORDER BY service_id
+FOR UPDATE;
+UPDATE service_seats SET seats_left = seats_left - 1 WHERE service_id IN (101, 102);
+COMMIT;
+-- Run in two sessions: B waits at the SELECT, then completes after A.
+-- Result: 101 = 3, 102 = 3.
