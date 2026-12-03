@@ -27,7 +27,8 @@ pennine-rail-sql/
     ├── 07_window_functions.sql  # window-function analysis: revenue share, running totals, moving averages, ranking, latest record per station, month-on-month change and sales-gap detection
     ├── 08_constraints.sql      # orphan checks, data corrections, foreign keys and CHECK constraints
     ├── 09_normalisation.sql  # functional dependencies, normal-form review and fare-dependency check
-    └── 10_indexes.sql     # scaled-up test table, before/after query plans, index choices
+    ├── 10_indexes.sql     # scaled-up test table, before/after query plans, index choices
+    └── 11_transactions.sql # transactional reload, concurrency, deadlock and isolation-level demonstrations
 ```
 
 ## How to run
@@ -47,9 +48,12 @@ psql -d pennine_rail -P pager=off -f sql/06_dates_strings_sets.sql
 psql -d pennine_rail -P pager=off -f sql/07_window_functions.sql
 psql -d pennine_rail -P pager=off -f sql/09_normalisation.sql
 psql -d pennine_rail -P pager=off -f sql/10_indexes.sql
+psql -d pennine_rail -P pager=off -f sql/11_transactions.sql
 ```
 
 `00_setup.sql` drops and rebuilds the tables from the raw load, which removes all constraints and restores two uncorrected rows. Always run `08_constraints.sql` immediately after it.
+
+`11_transactions.sql` includes a deliberate constraint violation; the ERROR and ROLLBACK it prints are expected. The two-session demonstrations are recorded as commented timelines and must be run by hand in two psql sessions.
 
 ## Data integrity
 
@@ -121,6 +125,48 @@ The real tables are unchanged.
 **Function-on-column fix:** `DATE_TRUNC('month', travel_date) = ...` hides the raw column, and the index is sorted by the raw value, so the planner cannot use it. PostgreSQL also has no statistics on the expression and guesses a default 0.5%. A bare range (`>= '2028-03-01' AND < '2028-04-01'`) uses the index and gives the same result. The earlier query files were checked and only use `DATE_TRUNC` in SELECT and GROUP BY, where an index would not help anyway.
 
 **Trade-off:** `tickets_big` has 4 indexes, so every inserted ticket costs 1 table write + 4 index writes. None is redundant: each covers a different column.
+
+## Transactions and concurrency
+
+`sql/11_transactions.sql` adds a daily sales summary table and shows how transactions keep it correct under failure and concurrent access. The two-session demonstrations were run in two psql sessions (A and B) on PostgreSQL 18.
+
+**Safe reload**
+
+`daily_sales_summary` (one row per travel date: completed tickets and revenue) is rebuilt with `DELETE` + `INSERT ... SELECT` inside one transaction. Before `COMMIT`, the summary's totals are compared with the same totals calculated from `tickets`, with no hard-coded values:
+
+| Check | Summary | Source (`tickets`, Completed) |
+|---|---|---|
+| Days | 14 | 14 |
+| Tickets | 52 | 52 |
+| Revenue | £622.50 | £622.50 |
+
+- **Readers never see a half-built table.** The `DELETE` writes new row versions marked as deleted by the reload transaction. Until a commit record for that transaction is written to the WAL, MVCC visibility rules hide those changes from other sessions, which kept seeing all 14 rows.
+- **A failed reload leaves the old data in place.** A test row with negative revenue violates `chk_revenue`, the transaction is aborted, and `COMMIT` returns `ROLLBACK`. No commit record is written, so the deleted-row marks never become visible and the original 14 rows remain.
+
+**Lost update (seat booking)**
+
+| | Before | Two bookings | Result |
+|---|---|---|---|
+| Value computed in the application | 5 seats | Both sessions read 5 and write 4 | 4 (one booking lost) |
+| `SELECT ... FOR UPDATE` | 5 seats | B's read waits for A's commit, then reads 4 and writes 3 | 3 |
+| `SET seats_left = seats_left - 1` | 5 seats | B's update waits, then re-reads the committed row | 3 |
+
+Without a lock, B's write was based on an out-of-date read and overwrote A's booking. `FOR UPDATE` locks the row when it is read, so the second session reads only the latest committed value. When no decision is needed before the write, letting the database evaluate the expression is the simpler fix.
+
+**Deadlock**
+
+Session A updated service 101 then 102; session B updated 102 then 101. Each waited for a lock the other held, PostgreSQL detected the cycle (`ERROR: deadlock detected`), and aborted B. B's `COMMIT` returned `ROLLBACK`. The fix is to lock rows in one consistent order before updating (`SELECT ... ORDER BY service_id FOR UPDATE`). The second session then waits on the first row without holding any lock, so no cycle can form; both bookings completed (101 = 3, 102 = 3). Applications should still retry the whole transaction on a deadlock error.
+
+**Isolation level for reports**
+
+A two-query report (total revenue, then number of days) ran while another session committed a new day between the two queries:
+
+| Isolation level | Revenue query | Day count | Consistent? |
+|---|---|---|---|
+| Read Committed (default) | £622.50 (14 days) | 15 | No: each statement takes a new snapshot, so the second query sees the new commit |
+| Repeatable Read | £622.50 (14 days) | 14 | Yes: one snapshot, taken at the first query, is used for the whole transaction |
+
+Multi-query reports that must agree with each other run under Repeatable Read.
 
 ## Findings
 
