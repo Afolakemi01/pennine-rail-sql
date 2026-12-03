@@ -118,3 +118,28 @@ UPDATE service_seats SET seats_left = seats_left - 1 WHERE service_id IN (101, 1
 COMMIT;
 -- Run in two sessions: B waits at the SELECT, then completes after A.
 -- Result: 101 = 3, 102 = 3.
+
+-- ---------------------------------------------------------------
+-- Isolation: two-query report while another session commits a new day
+-- B's single INSERT autocommits at step 3.
+-- ---------------------------------------------------------------
+-- Read Committed (default): each statement takes a new snapshot.
+-- 1 A: BEGIN;
+-- 2 A: SELECT SUM(revenue_gbp) FROM daily_sales_summary;   -- 622.50 (14 days)
+-- 3 B: INSERT INTO daily_sales_summary VALUES ('2026-12-31', 2, 30.00);  -- COMMITTED
+-- 4 A: SELECT COUNT(*) FROM daily_sales_summary;           -- 15
+-- 5 A: COMMIT;
+-- Result: revenue covers 14 days but the count shows 15; the report is inconsistent.
+
+-- Repeatable Read: one snapshot, taken at the first query (step 2),
+-- is reused for the whole transaction.
+-- 1 A: BEGIN ISOLATION LEVEL REPEATABLE READ;
+-- 2 A: SELECT SUM(revenue_gbp) ...;                        -- 622.50, snapshot taken
+-- 3 B: INSERT ... ('2026-12-31', 2, 30.00);                -- COMMITTED after the snapshot
+-- 4 A: SELECT COUNT(*) ...;                                -- 14
+-- 5 A: COMMIT;
+-- 5b A: SELECT COUNT(*) ...;                               -- 15 (new transaction, new snapshot)
+-- Result: both report queries see the same 14 days.
+
+-- Cleanup
+DELETE FROM daily_sales_summary WHERE travel_date = '2026-12-31';
