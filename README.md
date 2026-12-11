@@ -7,7 +7,7 @@ One table, `tickets`, at the grain of one row per ticket sold. It covers 60 tick
 Two reference tables support multi-table analysis:
 
 - `regions`: one row per operating region (code, name, regional manager).
-- `stations`: one row per station, with its region and its hub station. Tickets link to stations by station name.
+- `stations`: one row per station, with its region and its hub station. Tickets link to stations by station code.
 
 The reference tables are loaded as received from the source system. Foreign keys and CHECK constraints are added afterwards by `08_constraints.sql` (see Data integrity).
 
@@ -16,19 +16,22 @@ The reference tables are loaded as received from the source system. Foreign keys
 ```
 pennine-rail-sql/
 ├── README.md
+├── docs/
+│   └── data_model.md             # conceptual, logical and physical model, constraint review
 └── sql/
-    ├── 00_setup.sql          # creates and loads the tickets, stations and regions tables
+    ├── 00_setup.sql              # creates and loads the tickets, stations and regions tables
     ├── 01_explore.sql            # data profiling checks
     ├── 02_business_questions.sql # commercial questions and answers
     ├── 03_aggregation_questions.sql # grouped totals, rating bands and averages
     ├── 04_join_questions.sql     # multi-table analysis and referential integrity checks
     ├── 05_subquery_questions.sql # subqueries, CTEs, NULL-safe anti-joins and fan-out checks
     ├── 06_dates_strings_sets.sql # date and string reporting, set operations and recursive CTEs
-    ├── 07_window_functions.sql  # window-function analysis: revenue share, running totals, moving averages, ranking, latest record per station, month-on-month change and sales-gap detection
-    ├── 08_constraints.sql      # orphan checks, data corrections, foreign keys and CHECK constraints
-    ├── 09_normalisation.sql  # functional dependencies, normal-form review and fare-dependency check
-    ├── 10_indexes.sql     # scaled-up test table, before/after query plans, index choices
-    └── 11_transactions.sql # transactional reload, concurrency, deadlock and isolation-level demonstrations
+    ├── 07_window_functions.sql   # window-function analysis: revenue share, running totals, moving averages, ranking, latest record per station, month-on-month change and sales-gap detection
+    ├── 08_constraints.sql        # orphan checks, data corrections, foreign keys and CHECK constraints
+    ├── 09_normalisation.sql      # functional dependencies, normal-form review and fare-dependency check
+    ├── 10_indexes.sql            # scaled-up test table, before/after query plans, index choices
+    ├── 11_transactions.sql       # transactional reload, concurrency, deadlock and isolation-level demonstrations
+    └── 12_data_model.sql         # migrates ticket-to-station links to station_code and adds CHECK constraints
 ```
 
 ## How to run
@@ -49,11 +52,14 @@ psql -d pennine_rail -P pager=off -f sql/07_window_functions.sql
 psql -d pennine_rail -P pager=off -f sql/09_normalisation.sql
 psql -d pennine_rail -P pager=off -f sql/10_indexes.sql
 psql -d pennine_rail -P pager=off -f sql/11_transactions.sql
+psql -d pennine_rail -v ON_ERROR_STOP=1 -f sql/12_data_model.sql
 ```
 
 `00_setup.sql` drops and rebuilds the tables from the raw load, which removes all constraints and restores two uncorrected rows. Always run `08_constraints.sql` immediately after it.
 
 `11_transactions.sql` includes a deliberate constraint violation; the ERROR and ROLLBACK it prints are expected. The two-session demonstrations are recorded as commented timelines and must be run by hand in two psql sessions.
+
+`12_data_model.sql` changes how tickets link to stations (the `origin` and `destination` name columns become `origin_station_code` and `destination_station_code`). Run it last: scripts 01–11 query the schema as it was before this change.
 
 ## Data integrity
 
@@ -65,10 +71,12 @@ psql -d pennine_rail -P pager=off -f sql/11_transactions.sql
 
 | Constraint | Rule | ON DELETE | Reason |
 |---|---|---|---|
-| `fk_tickets_origin` | `tickets.origin` → `stations.station_name` | RESTRICT | Tickets are sales records; a station with ticket history cannot be removed |
-| `fk_tickets_destination` | `tickets.destination` → `stations.station_name` | RESTRICT | As above |
+| `fk_tickets_origin_station` | `tickets.origin_station_code` → `stations.station_code` | RESTRICT | Tickets are sales records; a station with ticket history cannot be removed |
+| `fk_tickets_destination_station` | `tickets.destination_station_code` → `stations.station_code` | RESTRICT | As above |
 | `fk_stations_region_code` | `stations.region_code` → `regions.region_code` | RESTRICT | Deleting a region must not silently remove its stations |
 | `fk_stations_hub_code` | `stations.hub_station_code` → `stations.station_code` | SET NULL | NULL already means "no hub"; if a hub is removed, its stations become hub-less rather than invalid |
+
+The ticket foreign keys originally referenced `stations.station_name`; `12_data_model.sql` moved them to the primary key (see Data model and normalisation).
 
 **CHECK constraints**
 
@@ -78,6 +86,8 @@ psql -d pennine_rail -P pager=off -f sql/11_transactions.sql
 | `chk_tickets_customer_rating` | `customer_rating BETWEEN 1 AND 5` | Matches the 1–5 survey scale; NULL (no response) is still allowed |
 | `chk_tickets_purchase_before_travel` | `travel_date >= purchase_date` | Same-day purchases are valid; travel before purchase is not |
 | `chk_tickets_status` | `ticket_status` is `Completed` or `Refunded` | The only statuses in use; a new status requires a deliberate change to this rule |
+| `chk_tickets_origin_not_destination` | `origin_station_code <> destination_station_code` | A ticket is a journey between two different stations |
+| `chk_stations_not_own_hub` | `hub_station_code <> station_code` | A hub is recorded as NULL; a self-reference would give "is a hub" two representations |
 
 **Data corrections**
 
@@ -92,8 +102,18 @@ Correcting the rating raised the network average rating from 3.76 to 3.85 and ch
 
 `sql/09_normalisation.sql` documents the functional dependencies behind the schema and reviews it against the first three normal forms.
 
+```mermaid
+erDiagram
+    REGION  ||--o{ STATION : "contains"
+    STATION ||--o{ TICKET  : "is origin of"
+    STATION ||--o{ TICKET  : "is destination of"
+    STATION |o--o{ STATION : "is hub for"
+```
+
+The full conceptual, logical and physical model, with a review of the model against the live constraints, is in [`docs/data_model.md`](docs/data_model.md).
+
 **Functional dependencies**
-- `tickets`: `ticket_id -> purchase_date, travel_date, origin, destination, ticket_type, travel_class, passenger_type, sales_channel, price_gbp, ticket_status, customer_rating`
+- `tickets`: `ticket_id -> purchase_date, travel_date, origin_station_code, destination_station_code, ticket_type, travel_class, passenger_type, sales_channel, price_gbp, ticket_status, customer_rating`
 - `stations`: `station_code -> station_name, region_code, hub_station_code` and `station_name -> station_code, region_code, hub_station_code` (two candidate keys; `station_code` is the primary key and `station_name` is `UNIQUE`)
 - `regions`: `region_code -> region_name, regional_manager`
 
@@ -102,8 +122,10 @@ Correcting the rating raised the network average rating from 3.76 to 3.85 and ch
 **Design decisions**
 - **Price is stored on each ticket.** A check for `(origin, destination, ticket_type, travel_class, passenger_type) -> price_gbp` found no conflicting prices, but only 11 of 47 combinations occur more than once. Fares change over time, so `price_gbp` records the price paid at purchase. Moving it to a fares table would rewrite historical sales whenever a fare changed.
 - **Region is not copied onto tickets.** Regional reporting joins `tickets -> stations -> regions`. Storing the region on each ticket would save one join but create an update anomaly if a station changed region.
-- **Fixed value sets use CHECK constraints, not lookup tables.** Ticket type, class, passenger type, channel and status have no attributes of their own, so a lookup table would add joins without removing any dependency.
-- **Known trade-off:** `tickets` references stations by name, a descriptive attribute that can change. Renaming a station is blocked by the foreign keys (default `ON UPDATE NO ACTION`) while tickets still reference the old name. Migrating `tickets` to `station_code`, with a view that keeps the current column names for existing queries, is a planned improvement.
+- **Fixed value sets use CHECK constraints, not lookup tables.** These columns have no attributes of their own, so a lookup table would add joins without removing any dependency. `ticket_status` has a CHECK; adding the same for ticket type, class, passenger type and channel is a planned improvement.
+- **Tickets reference stations by primary key, not name.** `12_data_model.sql` moved the ticket foreign keys from `station_name` to `station_code` inside one transaction (before and after: 60 rows, £756.50, 5 origin and 5 destination stations). A station can now be renamed without touching tickets. Trade-off: reports need a join to `stations` to show names.
+- **A hub is recorded as a NULL `hub_station_code`.** A CHECK blocks self-references, so hub counts stay correct and a hub chain cannot loop back on itself.
+- **The schema change runs in a single transaction, guarded by constraints.** Each new NOT NULL, FK and CHECK constraint validates existing rows, so any failure rolls back the whole change. Trade-off: `ALTER TABLE` locks `tickets` while it runs; negligible at 60 rows, but at production scale it would be scheduled for a quiet window.
 
 ## Performance and indexing
 
