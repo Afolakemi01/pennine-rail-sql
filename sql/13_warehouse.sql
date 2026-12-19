@@ -74,4 +74,59 @@ CREATE TABLE warehouse.fact_ticket_sales (
         OR (ticket_status = 'Refunded'  AND revenue_gbp = 0))
 );
 
+INSERT INTO warehouse.bank_holidays (holiday_date, holiday_name) VALUES
+    (DATE '2026-01-01', 'New Year''s Day'),
+    (DATE '2026-04-03', 'Good Friday'),
+    (DATE '2026-04-06', 'Easter Monday'),
+    (DATE '2026-05-04', 'Early May bank holiday'),
+    (DATE '2026-05-25', 'Spring bank holiday'),
+    (DATE '2026-08-31', 'Summer bank holiday'),
+    (DATE '2026-12-25', 'Christmas Day'),
+    (DATE '2026-12-28', 'Boxing Day (substitute day)');
+
+INSERT INTO warehouse.dim_date (date_key, full_date, day_name, month_number,month_name, quarter, year, is_weekend, is_bank_holiday)
+SELECT
+    TO_CHAR(d, 'YYYYMMDD')::INTEGER     AS date_key,
+    d::date                             AS full_date,
+    TO_CHAR(d, 'FMDay')                 AS day_name,
+    EXTRACT(MONTH FROM d)::INTEGER      AS month_number,
+    TO_CHAR(d, 'FMMonth')               AS month_name,
+    EXTRACT(QUARTER FROM d)::INTEGER    AS quarter,
+    EXTRACT(YEAR FROM d)::INTEGER       AS year,
+    EXTRACT(ISODOW FROM d) IN (6, 7)    AS is_weekend,
+    d:: DATE IN ( SELECT holiday_date
+        FROM warehouse.bank_holidays)   AS is_bank_holiday
+FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL '1 day') AS gs(d);
+
+INSERT INTO warehouse.dim_station (station_code, station_name, region_name)
+SELECT s.station_code,
+    s.station_name,
+    r.region_name
+FROM public.stations AS s
+JOIN public.regions AS r
+    ON s.region_code = r.region_code;
+
+INSERT INTO warehouse.fact_ticket_sales
+    (ticket_id, travel_date_key, origin_station_key, destination_station_key,
+     ticket_status, price_gbp, revenue_gbp, customer_rating)
+SELECT
+    t.ticket_id,
+    dd.date_key,
+    o.station_key,
+    ds.station_key,
+    t.ticket_status,
+    t.price_gbp,
+    CASE WHEN t.ticket_status = 'Completed' THEN t.price_gbp
+         WHEN t.ticket_status = 'Refunded'  THEN 0
+         ELSE NULL
+    END,
+    t.customer_rating                  
+FROM public.tickets AS t
+JOIN warehouse.dim_date    AS dd
+    ON dd.full_date = t.travel_date
+JOIN warehouse.dim_station AS o
+    ON o.station_code = t.origin_station_code
+JOIN warehouse.dim_station AS ds
+    ON ds.station_code = t.destination_station_code;
+
 COMMIT;
