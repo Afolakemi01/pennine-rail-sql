@@ -11,6 +11,8 @@ Two reference tables support multi-table analysis:
 
 The reference tables are loaded as received from the source system. Foreign keys and CHECK constraints are added afterwards by `08_constraints.sql` (see Data integrity).
 
+A separate `warehouse` schema holds a star schema built from these tables for analytical reporting (see Analytical model).
+
 ## Repository structure
 
 ```
@@ -31,7 +33,11 @@ pennine-rail-sql/
     ├── 09_normalisation.sql      # functional dependencies, normal-form review and fare-dependency check
     ├── 10_indexes.sql            # scaled-up test table, before/after query plans, index choices
     ├── 11_transactions.sql       # transactional reload, concurrency, deadlock and isolation-level demonstrations
-    └── 12_data_model.sql         # migrates ticket-to-station links to station_code and adds CHECK constraints
+    ├── 12_data_model.sql         # migrates ticket-to-station links to station_code and adds CHECK constraints
+    ├── 13_warehouse.sql          # builds and loads the warehouse star schema (dim_date, dim_station, fact_ticket_sales)
+    ├── 14_warehouse_checks.sql   # reconciles the warehouse against the source: row count, money totals, missing tickets
+    ├── 15_warehouse_queries.sql  # role-playing dimension queries: revenue by origin, destination and region pair
+    └── 16_shift_overlaps.sql     # staff shifts table and overlapping-shift self-join check
 ```
 
 ## How to run
@@ -53,13 +59,19 @@ psql -d pennine_rail -P pager=off -f sql/09_normalisation.sql
 psql -d pennine_rail -P pager=off -f sql/10_indexes.sql
 psql -d pennine_rail -P pager=off -f sql/11_transactions.sql
 psql -d pennine_rail -v ON_ERROR_STOP=1 -f sql/12_data_model.sql
+psql -d pennine_rail -v ON_ERROR_STOP=1 -f sql/13_warehouse.sql
+psql -d pennine_rail -P pager=off -f sql/14_warehouse_checks.sql
+psql -d pennine_rail -P pager=off -f sql/15_warehouse_queries.sql
+psql -d pennine_rail -P pager=off -f sql/16_shift_overlaps.sql
 ```
 
 `00_setup.sql` drops and rebuilds the tables from the raw load, which removes all constraints and restores two uncorrected rows. Always run `08_constraints.sql` immediately after it.
 
 `11_transactions.sql` includes a deliberate constraint violation; the ERROR and ROLLBACK it prints are expected. The two-session demonstrations are recorded as commented timelines and must be run by hand in two psql sessions.
 
-`12_data_model.sql` changes how tickets link to stations (the `origin` and `destination` name columns become `origin_station_code` and `destination_station_code`). Run it last: scripts 01–11 query the schema as it was before this change.
+`12_data_model.sql` changes how tickets link to stations (the `origin` and `destination` name columns become `origin_station_code` and `destination_station_code`). Scripts 01–11 query the schema as it was before this change; scripts 13–16 depend on it, so run them after 12.
+
+`13_warehouse.sql` drops and rebuilds the `warehouse` schema inside one transaction, so it can be re-run safely.
 
 ## Data integrity
 
@@ -126,6 +138,66 @@ The full conceptual, logical and physical model, with a review of the model agai
 - **Tickets reference stations by primary key, not name.** `12_data_model.sql` moved the ticket foreign keys from `station_name` to `station_code` inside one transaction (before and after: 60 rows, £756.50, 5 origin and 5 destination stations). A station can now be renamed without touching tickets. Trade-off: reports need a join to `stations` to show names.
 - **A hub is recorded as a NULL `hub_station_code`.** A CHECK blocks self-references, so hub counts stay correct and a hub chain cannot loop back on itself.
 - **The schema change runs in a single transaction, guarded by constraints.** Each new NOT NULL, FK and CHECK constraint validates existing rows, so any failure rolls back the whole change. Trade-off: `ALTER TABLE` locks `tickets` while it runs; negligible at 60 rows, but at production scale it would be scheduled for a quiet window.
+
+## Analytical model
+
+The `warehouse` schema holds a star schema built on top of the operational tables, so ticket revenue can be analysed by date, origin and destination without touching the source tables.
+
+```mermaid
+erDiagram
+    dim_date ||--o{ fact_ticket_sales : "travel date"
+    dim_station ||--o{ fact_ticket_sales : "origin"
+    dim_station ||--o{ fact_ticket_sales : "destination"
+
+    dim_date {
+        INTEGER date_key PK
+        DATE full_date UK
+        BOOLEAN is_weekend
+        BOOLEAN is_bank_holiday
+    }
+    dim_station {
+        INTEGER station_key PK
+        TEXT station_code UK
+        TEXT station_name
+        TEXT region_name
+    }
+    fact_ticket_sales {
+        INTEGER ticket_id PK
+        INTEGER travel_date_key FK
+        INTEGER origin_station_key FK
+        INTEGER destination_station_key FK
+        NUMERIC price_gbp
+        NUMERIC revenue_gbp
+        SMALLINT customer_rating
+    }
+```
+
+**Grain:** one row per ticket sold (completed or refunded), enforced by the primary key on `ticket_id`.
+
+**Design decisions**
+- `dim_station` is a role-playing dimension: the fact table references it twice, once for origin and once for destination, and queries join two aliased copies.
+- `dim_station` uses a surrogate key (`GENERATED ALWAYS AS IDENTITY`); `station_code` is kept as a UNIQUE natural key so the load's key lookup can never fan out.
+- Refunded tickets stay in the fact table with `revenue_gbp = 0`, enforced by a CHECK, so the grain is complete and revenue is never overstated.
+- All constraints are named (`pk_`, `fk_`, `uq_`, `chk_`), and foreign keys use the default `NO ACTION`, so dimension rows referenced by facts cannot be deleted.
+- `sql/13_warehouse.sql` rebuilds the schema inside one transaction, so a failed run leaves the previous warehouse untouched.
+
+**Reconciliation** (`sql/14_warehouse_checks.sql`)
+
+| Check | Source | Warehouse | Result |
+|---|---|---|---|
+| Row count | 60 | 60 | match |
+| Total price (£) | 756.50 | 756.50 | match |
+| Revenue, completed only (£) | 622.50 | 622.50 | match |
+| Missing tickets (anti-join) | — | 0 rows | pass |
+
+**Findings** (`sql/15_warehouse_queries.sql`)
+- North Yorkshire generates the most revenue as an origin (£204.50), while Greater Manchester leads as a destination (£265.00).
+- The highest-revenue region pair is North Yorkshire → Greater Manchester (£112.00 from 7 tickets).
+- West Yorkshire has the most journeys within a single region (12 tickets) but the lowest value per ticket among the main pairs (£54.50, about £4.54 each).
+
+**Rules constraints cannot enforce** (`sql/16_shift_overlaps.sql`)
+
+A CHECK only sees one row, so overlapping staff shifts are caught with a self-join instead: same staff, same date, different shift, and each shift starting before the other ends. The test data returns one genuine clash and correctly ignores back-to-back shifts.
 
 ## Performance and indexing
 
